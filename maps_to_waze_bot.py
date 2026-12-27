@@ -1,5 +1,5 @@
+import asyncio
 import os
-import re
 import logging
 import threading
 import requests
@@ -10,6 +10,8 @@ from urllib.parse import parse_qs, urlparse
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+from places import NotOnlyAddress, Place, find_places, google_url, waze_url
 
 # Import translations
 from translations import get_text, get_button_text, get_language_name, is_valid_language, LANGUAGES
@@ -24,638 +26,14 @@ except ImportError:
 
 
 
-# Google Maps API
-try:
-    import googlemaps
-    GOOGLE_MAPS_API_AVAILABLE = True
-except ImportError:
-    GOOGLE_MAPS_API_AVAILABLE = False
-    googlemaps = None
-
 # Admin panel settings
 ADMIN_USER_IDS = os.getenv('ADMIN_USER_IDS', '').split(',')  # Comma-separated list of admin Telegram user IDs
-
-# Track processed messages to prevent duplicates
-processed_messages = set()
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-def dms_to_decimal(degrees, minutes, seconds, direction):
-    """Convert DMS (Degrees, Minutes, Seconds) to decimal degrees"""
-    decimal = degrees + minutes/60 + seconds/3600
-    if direction in ['S', 'W']:
-        decimal = -decimal
-    return decimal
-
-def parse_dms_coordinates(text):
-    """Parse DMS coordinates like 31°44'49.8"N 35°01'46.6"E"""
-    # Pattern for DMS format: degrees°minutes'seconds"direction
-    dms_pattern = r'(\d+)°(\d+)\'([\d.]+)"([NSEW])\s*(\d+)°(\d+)\'([\d.]+)"([NSEW])'
-    match = re.search(dms_pattern, text)
-    
-    if match:
-        try:
-            # First coordinate (latitude)
-            lat_deg = int(match.group(1))
-            lat_min = int(match.group(2))
-            lat_sec = float(match.group(3))
-            lat_dir = match.group(4)
-            
-            # Second coordinate (longitude)
-            lng_deg = int(match.group(5))
-            lng_min = int(match.group(6))
-            lng_sec = float(match.group(7))
-            lng_dir = match.group(8)
-            
-            # Convert to decimal
-            lat = dms_to_decimal(lat_deg, lat_min, lat_sec, lat_dir)
-            lng = dms_to_decimal(lng_deg, lng_min, lng_sec, lng_dir)
-            
-            return lat, lng
-        except (ValueError, IndexError):
-            pass
-    
-    return None, None
-
-def expand_short_url(url):
-    """Expand short Google Maps URL to get the full URL with coordinates"""
-    try:
-        # Define headers for HTTP requests
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none'
-        }
-        
-        # Check if it's a short Google Maps URL
-        if 'maps.app.goo.gl' in url or 'goo.gl' in url:
-            # For maps.app.goo.gl, try to expand first, then fallback
-            if 'maps.app.goo.gl' in url:
-                # Try to expand the URL first
-                try:
-                    response = requests.get(url, allow_redirects=True, timeout=1, headers=headers)
-                    if response.url != url:
-                        logger.info(f"Successfully expanded maps.app.goo.gl: {response.url}")
-                        return response.url
-                except Exception as e:
-                    logger.warning(f"Failed to expand maps.app.goo.gl: {e}")
-                
-                # Fallback to place ID method
-                place_id = url.split('/')[-1].split('?')[0]
-                return f"https://www.google.com/maps/place/{place_id}"
-            
-            # For other short URLs, try GET request with shorter timeout
-            try:
-                response = requests.get(url, allow_redirects=True, timeout=1, headers=headers)
-                if response.url != url:
-                    logger.info(f"Successfully expanded URL: {response.url}")
-                    return response.url
-            except Exception as e:
-                logger.warning(f"GET request failed: {e}")
-            
-        return url
-    except Exception as e:
-        logger.error(f"Error expanding short URL: {e}")
-        return url
-
-def extract_coordinates_from_google_maps_api(url):
-    """Extract coordinates from Google Maps URL using Google Maps API"""
-    if not GOOGLE_MAPS_API_AVAILABLE:
-        logger.warning("Google Maps API not available")
-        return None, None
-    
-    try:
-        logger.info(f"Trying to extract coordinates via API for URL: {url}")
-        
-        # Get API key from environment
-        api_key = os.getenv('GOOGLE_MAPS_API_KEY')
-        if not api_key:
-            logger.warning("Google Maps API key not found")
-            return None, None
-        
-        # Initialize Google Maps client with shorter timeout
-        gmaps = googlemaps.Client(key=api_key, timeout=2)
-        
-        # First try to extract place ID from URL
-        place_id = extract_place_id_from_url(url)
-        logger.info(f"Extracted place ID: {place_id}")
-        
-        if place_id:
-            try:
-                # Get place details by place ID
-                logger.info(f"Calling Google Maps API with place ID: {place_id}")
-                place_details = gmaps.place(place_id)
-                
-                if place_details and 'result' in place_details:
-                    location = place_details['result'].get('geometry', {}).get('location', {})
-                    if location:
-                        lat = location.get('lat')
-                        lng = location.get('lng')
-                        if lat is not None and lng is not None:
-                            logger.info(f"Found coordinates via place ID: {lat}, {lng}")
-                            return lat, lng
-                else:
-                    logger.warning(f"No place details found for place ID: {place_id}")
-            except Exception as e:
-                logger.warning(f"Place ID method failed: {e}")
-        
-        # If place ID method fails, try text search
-        try:
-            logger.info("Trying text search method...")
-            # Extract location name from URL
-            expanded_url = expand_short_url(url)
-            
-            # Extract location name from the URL path
-            location_name = None
-            if '/place/' in expanded_url:
-                # Extract the place name from the URL
-                place_match = re.search(r'/place/([^/]+)', expanded_url)
-                if place_match:
-                    location_name = place_match.group(1).replace('+', ' ')
-                    logger.info(f"Extracted location name: {location_name}")
-            
-            if location_name:
-                # Search for the location
-                logger.info(f"Searching for location: {location_name}")
-                search_result = gmaps.places(location_name)
-                
-                if search_result and 'results' in search_result and search_result['results']:
-                    # Get the first result
-                    first_result = search_result['results'][0]
-                    location = first_result.get('geometry', {}).get('location', {})
-                    if location:
-                        lat = location.get('lat')
-                        lng = location.get('lng')
-                        if lat is not None and lng is not None:
-                            logger.info(f"Found coordinates via text search: {lat}, {lng}")
-                            return lat, lng
-                else:
-                    logger.warning(f"No search results found for: {location_name}")
-            else:
-                logger.warning("Could not extract location name from URL")
-        
-        except Exception as e:
-            logger.warning(f"Text search method failed: {e}")
-        
-        logger.warning("API method failed to find coordinates")
-        
-        # Final fallback: try to extract coordinates from URL patterns
-        try:
-            # Look for coordinates in the URL itself
-            coord_patterns = [
-                r'@(-?\d+\.?\d*),(-?\d+\.?\d*)',
-                r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)',
-                r'!1d(-?\d+\.?\d*)!2d(-?\d+\.?\d*)',
-                r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)!5d(-?\d+\.?\d*)',
-                r'search/(-?\d+\.?\d*),(-?\d+\.?\d*)'
-            ]
-            
-            for pattern in coord_patterns:
-                match = re.search(pattern, url)
-                if match:
-                    if len(match.groups()) >= 2:
-                        lat = float(match.group(1))
-                        lng = float(match.group(2))
-                        logger.info(f"Found coordinates via URL pattern: {lat}, {lng}")
-                        return lat, lng
-            
-            logger.warning("No coordinates found in URL patterns")
-        except Exception as e:
-            logger.warning(f"URL pattern extraction failed: {e}")
-        
-        return None, None
-        
-    except Exception as e:
-        logger.error(f"Error extracting coordinates via Google Maps API: {e}")
-        return None, None
-
-def extract_place_id_from_url(url):
-    """Extract place ID from Google Maps URL"""
-    try:
-        # Expand short URL first
-        expanded_url = expand_short_url(url)
-        logger.info(f"Expanded URL: {expanded_url}")
-        
-        # Pattern for place ID in URL - updated for modern Google Maps URLs
-        place_patterns = [
-            # Modern Google Maps place IDs
-            r'place_id=([^&]+)',
-            r'place/([^/]+)',
-            r'1s0x([^:]+):([^!]+)',
-            r'1s([^!]+)',
-            r'data=!4m2!3m1!1s([^!]+)',
-            r'([^/]+)/data=!4m2!3m1!1s([^!]+)',
-            # New patterns for modern URLs
-            r'@(-?\d+\.?\d*),(-?\d+\.?\d*)',
-            r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)',
-            r'!1d(-?\d+\.?\d*)!2d(-?\d+\.?\d*)',
-            # Short URL patterns
-            r'goo\.gl/maps/([^/?]+)',
-            r'maps\.app\.goo\.gl/([^/?]+)'
-        ]
-        
-        for pattern in place_patterns:
-            match = re.search(pattern, expanded_url)
-            if match:
-                if len(match.groups()) == 2:
-                    # For coordinate patterns, return None (coordinates will be extracted separately)
-                    if 'd' in pattern or '@' in pattern:
-                        continue
-                    # For patterns with two groups, combine them
-                    place_id = f"{match.group(1)}:{match.group(2)}"
-                else:
-                    place_id = match.group(1)
-                
-                # Clean up the place ID - remove query parameters and extra data
-                place_id = place_id.split('?')[0].split('&')[0].split('!')[0]
-                
-                # For Google Maps place IDs, we need the hex part
-                if '0x' in place_id:
-                    # Extract the hex part after 0x
-                    hex_match = re.search(r'0x([a-fA-F0-9]+)', place_id)
-                    if hex_match:
-                        return hex_match.group(1)
-                
-                return place_id
-        
-        return None
-        
-    except Exception as e:
-        logger.error(f"Error extracting place ID: {e}")
-        return None
-
-def extract_coordinates_from_input(text):
-    """Extract coordinates from text (Google Maps URL or coordinates)"""
-    # logger.info(f"Extracting coordinates from input: {text}")  # Removed for speed
-    
-    # First try direct coordinate parsing (fastest)
-    coord_pattern = r'(-?\d+\.?\d*),\s*(-?\d+\.?\d*)'
-    match = re.search(coord_pattern, text)
-    if match:
-        try:
-            lat, lng = float(match.group(1)), float(match.group(2))
-            # Validate coordinate ranges
-            if -90 <= lat <= 90 and -180 <= lng <= 180:
-                logger.info(f"Found coordinates via direct pattern: {lat}, {lng}")
-                return lat, lng
-        except ValueError:
-            pass
-    
-    # For Google Maps short URLs, try fast methods first, then API
-    if 'maps.app.goo.gl' in text:
-        logger.info("Processing short Google Maps URL")
-        try:
-            # First try to expand the URL to get the full URL
-            expanded_url = expand_short_url(text)
-            logger.info(f"Expanded URL: {expanded_url}")
-            
-            # Try to extract coordinates from expanded URL
-            coords = extract_coordinates_from_google_maps(expanded_url)
-            if coords[0] is not None:
-                logger.info(f"Found coordinates from expanded URL: {coords}")
-                return coords
-            
-            # If no coordinates found in expanded URL, try place ID method
-            place_id = text.split('/')[-1].split('?')[0]
-            fallback_url = f"https://www.google.com/maps/place/{place_id}"
-            
-            # Try to extract coordinates from fallback URL
-            coords = extract_coordinates_from_google_maps(fallback_url)
-            if coords[0] is not None:
-                logger.info(f"Found coordinates from fallback URL: {coords}")
-                return coords
-            
-            # If no coordinates found, try Google Maps API (slower but more reliable)
-            if GOOGLE_MAPS_API_AVAILABLE:
-                coords = extract_coordinates_from_google_maps_api(text)
-                if coords[0] is not None:
-                    logger.info(f"Found coordinates via API: {coords}")
-                    return coords
-                
-                # Try API with expanded URL
-                coords = extract_coordinates_from_google_maps_api(expanded_url)
-                if coords[0] is not None:
-                    logger.info(f"Found coordinates via API with expanded URL: {coords}")
-                    return coords
-            
-            # Final fallback: try to extract coordinates from the short URL itself
-            # Some short URLs contain coordinates in the path
-            coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', text)
-            if coords_match:
-                lat, lng = coords_match.groups()
-                # Validate coordinate ranges
-                lat, lng = float(lat), float(lng)
-                if -90 <= lat <= 90 and -180 <= lng <= 180:
-                    logger.info(f"Found coordinates in short URL: {lat}, {lng}")
-                    return lat, lng
-            
-            logger.warning("Could not extract coordinates from short URL")
-        except Exception as e:
-            logger.error(f"Error processing short URL: {e}")
-    
-    # Then try to extract from URL using standard methods (fast and reliable)
-    if any(keyword in text.lower() for keyword in ['maps.google.com', 'google.com/maps']):
-        coords = extract_coordinates_from_google_maps(text)
-        if coords[0] is not None:
-            logger.info(f"Found coordinates via standard method: {coords}")
-            return coords
-        
-        # If no coordinates found in URL, don't try API (too slow)
-        logger.warning("No coordinates found in Google Maps URL")
-    
-    # Try to extract DMS coordinates
-    coords = parse_dms_coordinates(text)
-    if coords[0] is not None:
-        logger.info(f"Found coordinates via DMS method: {coords}")
-        return coords
-    
-    logger.warning("No coordinates found in input")
-    return None, None
-
-def extract_coordinates_from_google_maps(url):
-    """Extract latitude and longitude from Google Maps URL"""
-    import urllib.parse
-    try:
-        expanded_url = url
-        # Если это consent.google.com, ищем только в параметре continue
-        if 'consent.google.com' in expanded_url:
-            continue_match = re.search(r'continue=([^&]+)', expanded_url)
-            if continue_match:
-                continue_data = urllib.parse.unquote(continue_match.group(1))
-                # Сначала ищем паттерн с плюсом
-                match = re.search(r'(-?\d+\.?\d*),\+(-?\d+\.?\d*)', continue_data)
-                if match:
-                    lat, lng = match.groups()
-                    logger.info(f"Found coordinates via consent continue +: {lat}, {lng}")
-                    return float(lat), float(lng)
-                # Потом обычный паттерн
-                match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', continue_data)
-                if match:
-                    lat, lng = match.groups()
-                    logger.info(f"Found coordinates via consent continue: {lat}, {lng}")
-                    return float(lat), float(lng)
-                # Ищем паттерн !3d и !4d (для place ссылок)
-                match = re.search(r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)', continue_data)
-                if match:
-                    lat, lng = match.groups()
-                    logger.info(f"Found coordinates via consent continue !3d!4d: {lat}, {lng}")
-                    return float(lat), float(lng)
-            return None, None
-        # Pattern for @lat,lng format
-        coords_pattern = r'@(-?\d+\.?\d*),(-?\d+\.?\d*)'
-        match = re.search(coords_pattern, expanded_url)
-        
-        if match:
-            lat, lng = match.groups()
-            logger.info(f"Found coordinates via @ pattern: {lat}, {lng}")
-            return float(lat), float(lng)
-        
-        # Pattern for @lat,lng,zoom format (with zoom level)
-        coords_zoom_pattern = r'@(-?\d+\.?\d*),(-?\d+\.?\d*),(\d+z)'
-        match = re.search(coords_zoom_pattern, expanded_url)
-        
-        if match:
-            lat, lng, zoom = match.groups()
-            logger.info(f"Found coordinates via @zoom pattern: {lat}, {lng}")
-            return float(lat), float(lng)
-        
-        # Pattern for !3d and !4d format (newer Google Maps)
-        coords_3d4d_pattern = r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)'
-        match = re.search(coords_3d4d_pattern, expanded_url)
-        
-        if match:
-            lat, lng = match.groups()
-            logger.info(f"Found coordinates via !3d!4d pattern: {lat}, {lng}")
-            return float(lat), float(lng)
-        
-        # Pattern for !1d and !2d format (alternative)
-        coords_1d2d_pattern = r'!1d(-?\d+\.?\d*)!2d(-?\d+\.?\d*)'
-        match = re.search(coords_1d2d_pattern, expanded_url)
-        
-        if match:
-            lat, lng = match.groups()
-            logger.info(f"Found coordinates via !1d!2d pattern: {lat}, {lng}")
-            return float(lat), float(lng)
-        
-        # Pattern for ll parameter
-        parsed_url = urlparse(expanded_url)
-        if 'll' in parsed_url.query:
-            params = parse_qs(parsed_url.query)
-            if 'll' in params:
-                coords = params['ll'][0].split(',')
-                if len(coords) == 2:
-                    logger.info(f"Found coordinates via ll parameter: {coords[0]}, {coords[1]}")
-                    return float(coords[0]), float(coords[1])
-        
-        # Pattern for q parameter with coordinates
-        if 'q' in parsed_url.query:
-            params = parse_qs(parsed_url.query)
-            if 'q' in params:
-                q_value = params['q'][0]
-                coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', q_value)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    logger.info(f"Found coordinates via q parameter: {lat}, {lng}")
-                    return float(lat), float(lng)
-        
-        # Pattern for place parameter (newer Google Maps format)
-        if 'place' in parsed_url.path:
-            # Try to extract coordinates from place path
-            place_pattern = r'place/([^/]+)'
-            place_match = re.search(place_pattern, expanded_url)
-            if place_match:
-                place_data = place_match.group(1)
-                # Look for coordinates in the place data
-                coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', place_data)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    logger.info(f"Found coordinates via place path: {lat}, {lng}")
-                    return float(lat), float(lng)
-        
-        # Pattern for search parameter with coordinates
-        if 'search' in parsed_url.path:
-            search_pattern = r'search/([^/]+)'
-            search_match = re.search(search_pattern, expanded_url)
-            if search_match:
-                search_data = search_match.group(1)
-                # Look for coordinates in the search data
-                coords_match = re.search(r'(-?\d+\.?\d*),\+(-?\d+\.?\d*)', search_data)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    logger.info(f"Found coordinates via search path with +: {lat}, {lng}")
-                    return float(lat), float(lng)
-                # Also try without +
-                coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', search_data)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    logger.info(f"Found coordinates via search path: {lat}, {lng}")
-                    return float(lat), float(lng)
-                coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', search_data)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    logger.info(f"Found coordinates via search path: {lat}, {lng}")
-                    return float(lat), float(lng)
-        
-        # Try to extract coordinates from the entire expanded URL
-        # This is a fallback for complex URLs
-        # URL decode first to handle encoded coordinates
-        import urllib.parse
-        decoded_url = urllib.parse.unquote(expanded_url)
-        coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', decoded_url)
-        if coords_match:
-            lat, lng = coords_match.groups()
-            # Validate coordinate ranges
-            lat, lng = float(lat), float(lng)
-            if -90 <= lat <= 90 and -180 <= lng <= 180:
-                logger.info(f"Found coordinates via fallback pattern: {lat}, {lng}")
-                return lat, lng
-        
-        # Try to extract coordinates from /search/ path in Google Maps URL
-        search_pattern = r'/search/(-?\d+\.?\d*),?\s*(-?\d+\.?\d*)'
-        search_match = re.search(search_pattern, expanded_url)
-        if search_match:
-            lat, lng = search_match.groups()
-            # Validate coordinate ranges
-            lat, lng = float(lat), float(lng)
-            if -90 <= lat <= 90 and -180 <= lng <= 180:
-                logger.info(f"Found coordinates via search path pattern: {lat}, {lng}")
-                return lat, lng
-        
-        # Try to extract from the continue parameter in consent URLs (check this first)
-        continue_match = re.search(r'continue=([^&]+)', expanded_url)
-        if continue_match:
-            continue_data = urllib.parse.unquote(continue_match.group(1))
-            logger.info(f"Continue data: {continue_data}")
-            
-            # Look for coordinates in continue data
-            # Try different patterns for coordinates
-            coord_patterns = [
-                r'(-?\d+\.?\d*),(-?\d+\.?\d*)',  # Standard format
-                r'(-?\d+\.?\d*),\+(-?\d+\.?\d*)',  # With plus sign
-                r'(-?\d+\.?\d*),%2B(-?\d+\.?\d*)',  # URL encoded plus
-            ]
-            
-            for pattern in coord_patterns:
-                coords_match = re.search(pattern, continue_data)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    # Validate coordinate ranges
-                    lat, lng = float(lat), float(lng)
-                    if -90 <= lat <= 90 and -180 <= lng <= 180:
-                        logger.info(f"Found coordinates via continue parameter: {lat}, {lng}")
-                        return lat, lng
-            
-            # Also try the original encoded continue data
-            original_continue = continue_match.group(1)
-            for pattern in coord_patterns:
-                coords_match = re.search(pattern, original_continue)
-                if coords_match:
-                    lat, lng = coords_match.groups()
-                    # Validate coordinate ranges
-                    lat, lng = float(lat), float(lng)
-                    if -90 <= lat <= 90 and -180 <= lng <= 180:
-                        logger.info(f"Found coordinates via original continue parameter: {lat}, {lng}")
-                        return lat, lng
-        
-        # Try to extract coordinates from search path (new pattern) - but only if it's not a consent URL
-        if 'consent.google.com' not in expanded_url:
-            search_coords_pattern = r'search/([^?]+)'
-            search_match = re.search(search_coords_pattern, expanded_url)
-            if search_match:
-                search_data = search_match.group(1)
-                # URL decode the search data first
-                import urllib.parse
-                decoded_data = urllib.parse.unquote(search_data)
-                logger.info(f"Decoded search data: {decoded_data}")
-                
-                # Try to find coordinates in decoded data with different patterns
-                coord_patterns = [
-                    r'(-?\d+\.?\d*),\+(-?\d+\.?\d*)',  # With plus sign
-                    r'(-?\d+\.?\d*),(-?\d+\.?\d*)',   # Standard format
-                    r'(-?\d+\.?\d*),%2B(-?\d+\.?\d*)', # URL encoded plus
-                ]
-                
-                for pattern in coord_patterns:
-                    coords_match = re.search(pattern, decoded_data)
-                    if coords_match:
-                        lat, lng = coords_match.groups()
-                        # Validate coordinate ranges
-                        lat, lng = float(lat), float(lng)
-                        if -90 <= lat <= 90 and -180 <= lng <= 180:
-                            logger.info(f"Found coordinates via search path pattern: {lat}, {lng}")
-                            return lat, lng
-                
-                # Also try in the original search_data (before decoding)
-                for pattern in coord_patterns:
-                    coords_match = re.search(pattern, search_data)
-                    if coords_match:
-                        lat, lng = coords_match.groups()
-                        # Validate coordinate ranges
-                        lat, lng = float(lat), float(lng)
-                        if -90 <= lat <= 90 and -180 <= lng <= 180:
-                            logger.info(f"Found coordinates via original search data: {lat}, {lng}")
-                            return lat, lng
-        else:
-            # For consent URLs, skip search path extraction and go directly to continue parameter
-            logger.info("Skipping search path extraction for consent URL")
-            # Don't return here, continue to the next checks
-            pass
-        
-        # Try to extract coordinates from place path (modern Google Maps format)
-        place_coords_pattern = r'place/([^/]+)'
-        place_match = re.search(place_coords_pattern, expanded_url)
-        if place_match:
-            place_data = place_match.group(1)
-            # Look for coordinates in the place data
-            coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', place_data)
-            if coords_match:
-                lat, lng = coords_match.groups()
-                # Validate coordinate ranges
-                lat, lng = float(lat), float(lng)
-                if -90 <= lat <= 90 and -180 <= lng <= 180:
-                    logger.info(f"Found coordinates via place path: {lat}, {lng}")
-                    return lat, lng
-        
-        # Try to extract from complex query parameters
-        # Look for coordinates in various parameter formats
-        for param_name in ['q', 'll', 'sll', 'daddr']:
-            if param_name in parsed_url.query:
-                params = parse_qs(parsed_url.query)
-                if param_name in params:
-                    param_value = params[param_name][0]
-                    # Try to find coordinates in parameter value
-                    coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', param_value)
-                    if coords_match:
-                        lat, lng = coords_match.groups()
-                        lat, lng = float(lat), float(lng)
-                        if -90 <= lat <= 90 and -180 <= lng <= 180:
-                            return lat, lng
-        
-        # Try to extract from path segments
-        path_segments = parsed_url.path.split('/')
-        for segment in path_segments:
-            coords_match = re.search(r'(-?\d+\.?\d*),(-?\d+\.?\d*)', segment)
-            if coords_match:
-                lat, lng = coords_match.groups()
-                lat, lng = float(lat), float(lng)
-                if -90 <= lat <= 90 and -180 <= lng <= 180:
-                    return lat, lng
-        
-        return None, None
-    except Exception as e:
-        logger.error(f"Error extracting coordinates: {e}")
-        return None, None
-
-def generate_waze_link(lat, lng):
-    """Generate Waze navigation link from coordinates"""
-    return f"https://waze.com/ul?ll={lat},{lng}&navigate=yes"
+# httpx logs every request with the bot token in the address
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def is_admin_user(user_id: int) -> bool:
     """Check if user is admin"""
@@ -736,37 +114,8 @@ def create_language_keyboard() -> InlineKeyboardMarkup:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send a message when the command /start is issued."""
-    user_id = update.effective_user.id
-    lang = get_user_language(user_id)
-    message_id = update.message.message_id
-    chat_id = update.effective_chat.id
-    
-    # Create unique message identifier
-    message_key = f"{chat_id}_{message_id}_start"
-    
-    # Check if message was already processed
-    if message_key in processed_messages:
-        print(f"⚠️ DUPLICATE START command detected: {message_key}")
-        return
-    
-    # Add to processed messages
-    processed_messages.add(message_key)
-    
-    print(f"🔍 START command received from user {user_id}")
-    
-    # Track analytics
-    if ANALYTICS_AVAILABLE and analytics:
-        analytics.track_user_interaction(user_id, "start_command", True)
-    
-    api_status = get_text('api_available', lang) if GOOGLE_MAPS_API_AVAILABLE else get_text('api_unavailable', lang)
-    welcome_message = get_text('welcome', lang, api_status=api_status)
-    
-    print(f"📤 Sending welcome message to user {user_id}")
-    await update.message.reply_text(
-        welcome_message,
-        reply_markup=create_menu_keyboard(lang)
-    )
-    print(f"✅ Welcome message sent to user {user_id}")
+    lang = get_user_language(update.effective_user.id)
+    await update.message.reply_text(get_text('welcome', lang), reply_markup=create_menu_keyboard(lang))
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send a message when the command /help is issued."""
@@ -843,123 +192,48 @@ async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await update.message.reply_text(message)
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle incoming messages and convert Google Maps links or coordinates to Waze"""
-    global processed_messages
-    
-    user_id = update.effective_user.id
-    lang = get_user_language(user_id)
-    message_text = update.message.text
-    
-    # Add unique message ID to prevent duplicates
-    message_id = update.message.message_id
-    chat_id = update.effective_chat.id
-    
-    # Create unique message identifier with timestamp
-    import time
-    current_time = int(time.time())
-    message_key = f"{chat_id}_{message_id}_{current_time}"
-    
-    # Check if message was already processed (within last 60 seconds)
-    for old_key in list(processed_messages):
-        if old_key.startswith(f"{chat_id}_{message_id}_"):
-            old_time = int(old_key.split('_')[-1])
-            if current_time - old_time < 60:  # Within 60 seconds
-                print(f"⚠️ DUPLICATE message detected: {message_key}")
-                return
-    
-    # Add to processed messages
-    processed_messages.add(message_key)
-    
-    # Clean up old messages (keep only last 500 and remove old ones)
-    if len(processed_messages) > 500:
-        # Remove messages older than 5 minutes
-        current_time = int(time.time())
-        processed_messages = {key for key in processed_messages 
-                           if current_time - int(key.split('_')[-1]) < 300}
-    
-    print(f"🔍 MESSAGE received from user {user_id} (msg_id: {message_id}): {message_text[:50]}...")
-    
-    # Get user info for analytics
-    user_info = {
-        "username": update.effective_user.username,
-        "first_name": update.effective_user.first_name,
-        "last_name": update.effective_user.last_name,
-        "is_bot": update.effective_user.is_bot
-    }
-    
-    # Track request with timing
-    start_time = time.time()
-    
-    # Track analytics
-    if ANALYTICS_AVAILABLE and analytics:
-        analytics.track_user_interaction(user_id, "message_received", True, {"message_length": len(message_text)}, user_info)
-    
-    # Send initial "typing" indicator
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    
-    # Initialize processing message variable
-    processing_msg = None
-    
-    # Send processing message for longer operations
-    if any(keyword in message_text.lower() for keyword in ['maps.google.com', 'goo.gl', 'maps.app.goo.gl']):
-        processing_msg = await update.message.reply_text(get_text('processing', lang))
-    
-    # Extract coordinates from input (URL or direct coordinates)
-    lat, lng = extract_coordinates_from_input(message_text)
-    
-    print(f"🔍 EXTRACTED coordinates: lat={lat}, lng={lng}")
-    
-    if lat is None or lng is None:
-        # Track failed processing
-        if ANALYTICS_AVAILABLE and analytics:
-            analytics.track_link_processing(user_id, message_text, False, error="No coordinates found")
-        
-        # Track failed request
-        if ANALYTICS_AVAILABLE and analytics:
-            response_time = time.time() - start_time
-            analytics.track_request(user_id, "coordinate_extraction", message_text, response_time, False, user_info)
-        
-        # Check if it's a Google Maps URL that couldn't be processed
-        if 'maps.google.com' in message_text or 'goo.gl' in message_text or 'maps.app.goo.gl' in message_text:
-            error_message = get_text('error_google_maps', lang)
-        else:
-            error_message = get_text('error_general', lang)
-        
-        # Edit processing message if it was sent, otherwise send new message
-        if processing_msg is not None:
-            try:
-                await processing_msg.edit_text(error_message)
-            except:
-                # Fallback to sending new message if edit fails
-                await update.message.reply_text(error_message)
-        else:
-            await update.message.reply_text(error_message)
-        return
-    
-    # Track successful processing
-    if ANALYTICS_AVAILABLE and analytics:
-        analytics.track_link_processing(user_id, message_text, True, coordinates=(lat, lng))
-    
-    # Generate Waze link
-    waze_url = generate_waze_link(lat, lng)
-    
-    response_message = get_text('coordinates_extracted', lang, lat=lat, lng=lng, waze_url=waze_url)
-    
-    # Edit processing message if it was sent, otherwise send new message
-    if processing_msg is not None:
-        try:
-            await processing_msg.edit_text(response_message)
-        except:
-            # Fallback to sending new message if edit fails
-            await update.message.reply_text(response_message)
+def format_places(places, lang):
+    """Text and buttons for one place or for several to choose from."""
+    if len(places) == 1:
+        place = places[0]
+        address = place.address if place.name not in place.address else place.address or place.name
+        title = [place.name] if place.name and place.name not in address else []
+        text = "📍 " + "\n".join(title + [address or f"{place.lat}, {place.lng}"])
+        buttons = [[InlineKeyboardButton("Waze", url=waze_url(place)), InlineKeyboardButton("Google Maps", url=google_url(place))]]
     else:
-        await update.message.reply_text(response_message)
-    
-    # Track request completion
-    if ANALYTICS_AVAILABLE and analytics:
-        response_time = time.time() - start_time
-        analytics.track_request(user_id, "coordinate_extraction", message_text, response_time, True, user_info)
+        lines = [f"{i}. {p.name}\n{p.address}" for i, p in enumerate(places, 1)]
+        text = get_text('several_places', lang) + "\n\n" + "\n\n".join(lines)
+        buttons = [[InlineKeyboardButton(f"{i}. {p.name}"[:60], url=waze_url(p))] for i, p in enumerate(places, 1)]
+    return text, InlineKeyboardMarkup(buttons)
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Answer a link, coordinates, an address or a Telegram location with a Waze route."""
+    message = update.message
+    lang = get_user_language(update.effective_user.id)
+
+    if message.venue:
+        point = message.venue.location
+        places = [Place(point.latitude, point.longitude, message.venue.title, message.venue.address)]
+    elif message.location:
+        places = [Place(message.location.latitude, message.location.longitude)]
+    else:
+        try:
+            await message.chat.send_action("typing")
+        except Exception as e:  # the hint is optional, the answer is not
+            logger.warning("Typing indicator failed: %s", type(e).__name__)
+        try:
+            places = await asyncio.to_thread(find_places, message.text or message.caption or "", lang)
+        except NotOnlyAddress:
+            await message.reply_text(get_text('error_not_only_address', lang))
+            return
+
+    logger.info("Request answered, places found: %d", len(places))
+    if not places:
+        await message.reply_text(get_text('error_general', lang))
+        return
+    text, buttons = format_places(places, lang)
+    await message.reply_text(text, reply_markup=buttons, disable_web_page_preview=True)
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -1531,7 +805,8 @@ def main():
     application.add_handler(CommandHandler("language", language_command))
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(CommandHandler("myid", myid_command))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & ((filters.TEXT & ~filters.COMMAND) | filters.CAPTION | filters.LOCATION | filters.VENUE), handle_message))
     application.add_handler(CallbackQueryHandler(button_callback))
     
     # Add error handler
@@ -1674,7 +949,6 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     """Handle errors in the bot"""
     print(f"❌ Error: {context.error}")
     print(f"❌ Error type: {type(context.error)}")
-    print(f"❌ Update: {update}")
     
     # Handle different types of updates
     if update and hasattr(update, 'message') and update.message:

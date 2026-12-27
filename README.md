@@ -1,15 +1,17 @@
 # Maps to Waze Telegram Bot
 
-A Telegram bot that converts Google Maps links and coordinates to Waze navigation links.
+A Telegram bot that opens a place in Waze: send a Google Maps link, an address, a Telegram location or coordinates.
 
 ## Features
 
-- ✅ Convert Google Maps links to Waze links
+- ✅ Convert Google Maps links to Waze links, also when shared together with text
+- ✅ Find an address or a place by name (Google Places, up to three options)
+- ✅ Accept Telegram locations and venues
 - ✅ Support for shortened Google Maps URLs (maps.app.goo.gl)
 - ✅ Parse decimal coordinates (40.7128, -74.0060)
 - ✅ Parse DMS coordinates (31°44'49.8"N 35°01'46.6"E)
 - ✅ Automatic URL expansion for short links
-- ✅ Multi-language support (English, Russian)
+- ✅ Multi-language support (English, Russian, Ukrainian, Hebrew)
 - ✅ Interactive buttons and menus
 - ✅ User language preferences
 - ✅ Admin commands and analytics
@@ -100,7 +102,7 @@ Create `.env` file or set environment variables:
 TELEGRAM_BOT_TOKEN=your_bot_token_here
 ADMIN_USER_IDS=your_user_id_here
 PORT=8081
-GOOGLE_MAPS_API_KEY=your_google_maps_api_key_here  # Optional
+GOOGLE_MAPS_API_KEY=your_google_maps_api_key_here  # Needed to search by address or name
 ENVIRONMENT=production  # For production deployment
 ```
 
@@ -115,7 +117,7 @@ ENVIRONMENT=production  # For production deployment
 
 ## Interactive Features
 
-- **Language Selection**: Choose between English and Russian
+- **Language Selection**: Choose between English, Russian, Ukrainian and Hebrew
 - **Menu Navigation**: Interactive buttons for easy navigation
 - **User Preferences**: Bot remembers your language choice
 - **Admin Panel**: Analytics and management tools
@@ -123,6 +125,7 @@ ENVIRONMENT=production  # For production deployment
 ## Architecture
 
 - **maps_to_waze_bot.py** - Main bot logic with all handlers
+- **places.py** - Finds places in a message: links, coordinates, addresses
 - **main.py** - Entry point
 - **translations.py** - Multi-language support
 - **Dockerfile** - Container configuration
@@ -135,6 +138,7 @@ ENVIRONMENT=production  # For production deployment
 ```
 maps-to-waze-bot/
 ├── maps_to_waze_bot.py      # Main bot logic
+├── places.py                # Place finder
 ├── main.py                  # Entry point
 ├── translations.py          # Language translations
 ├── requirements.txt         # Dependencies
@@ -161,12 +165,7 @@ maps-to-waze-bot/
 
 ## Logging
 
-The bot provides detailed logging including:
-- User interactions and button clicks
-- URL expansion processes
-- Coordinate extraction and conversion
-- Error handling and recovery
-- Performance metrics
+The log holds errors, button presses with user IDs, and the number of places found. Message text and the bot token are not logged.
 
 ## Contributing
 
