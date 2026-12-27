@@ -7,6 +7,9 @@ A Telegram bot that opens a place in Waze: send a Google Maps link, an address, 
 - ✅ Convert Google Maps links to Waze links, also when shared together with text
 - ✅ Find an address or a place by name (Google Places, up to three options)
 - ✅ Accept Telegram locations and venues
+- ✅ Pick the address out of a whole invitation
+- ✅ Reply in the language of the message
+- ✅ Daily limit of address searches per person
 - ✅ Support for shortened Google Maps URLs (maps.app.goo.gl)
 - ✅ Parse decimal coordinates (40.7128, -74.0060)
 - ✅ Parse DMS coordinates (31°44'49.8"N 35°01'46.6"E)
@@ -107,6 +110,7 @@ ADMIN_USER_IDS=your_user_id_here
 PORT=8081
 GOOGLE_MAPS_API_KEY=your_google_maps_api_key_here  # Needed to search by address or name
 ENVIRONMENT=production  # For production deployment
+DAILY_SEARCHES=30  # Optional, address searches per person per day
 ```
 
 ## Bot Commands

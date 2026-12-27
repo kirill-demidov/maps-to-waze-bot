@@ -1,6 +1,9 @@
 import asyncio
 import os
+import re
 import logging
+from collections import Counter
+from datetime import datetime, timezone
 import threading
 import requests
 import json
@@ -11,7 +14,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-from places import NotOnlyAddress, Place, find_places, google_url, waze_url
+from places import LimitReached, NotOnlyAddress, Place, find_places, google_url, waze_url
 
 # Import translations
 from translations import get_text, get_button_text, get_language_name, is_valid_language, LANGUAGES
@@ -39,15 +42,30 @@ def is_admin_user(user_id: int) -> bool:
     """Check if user is admin"""
     return str(user_id) in ADMIN_USER_IDS
 
-def get_user_language(user_id: int) -> str:
-    """Get user's preferred language"""
+def get_user_language(user) -> str:
+    """The language chosen in the menu, or the one Telegram itself runs in."""
     try:
-        # Try to load user preferences from file
         with open('user_preferences.json', 'r', encoding='utf-8') as f:
-            preferences = json.load(f)
-            return preferences.get(str(user_id), 'en')
+            saved = json.load(f).get(str(user.id))
     except (FileNotFoundError, json.JSONDecodeError):
-        return 'en'
+        saved = None
+    code = saved or (getattr(user, 'language_code', None) or 'en').split('-')[0].lower()
+    code = {'iw': 'he'}.get(code, code)
+    return code if is_valid_language(code) else 'en'
+
+
+def reply_language(user, text) -> str:
+    """Answer in the language of the message. Latin letters say little: many people type addresses in them."""
+    chosen = get_user_language(user)
+    text = re.sub(r'https?://\S+', '', text or '')
+    if re.search('[א-ת]', text):
+        return 'he'
+    if re.search('[іїєґ]', text, re.I):
+        return 'uk'
+    if re.search('[а-яё]', text, re.I):
+        return chosen if chosen in ('ru', 'uk') else 'ru'
+    return chosen
+
 
 def save_user_language(user_id: int, language: str):
     """Save user's language preference"""
@@ -114,13 +132,12 @@ def create_language_keyboard() -> InlineKeyboardMarkup:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send a message when the command /start is issued."""
-    lang = get_user_language(update.effective_user.id)
+    lang = get_user_language(update.effective_user)
     await update.message.reply_text(get_text('welcome', lang), reply_markup=create_menu_keyboard(lang))
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send a message when the command /help is issued."""
-    user_id = update.effective_user.id
-    current_lang = get_user_language(user_id)
+    current_lang = get_user_language(update.effective_user)
     
     help_text = get_text('help', current_lang)
     await update.message.reply_text(
@@ -130,8 +147,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send menu when the command /menu is issued."""
-    user_id = update.effective_user.id
-    current_lang = get_user_language(user_id)
+    current_lang = get_user_language(update.effective_user)
     
     menu_text = get_text('menu', current_lang)
     await update.message.reply_text(
@@ -141,8 +157,7 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def language_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send language selection when the command /language is issued."""
-    user_id = update.effective_user.id
-    current_lang = get_user_language(user_id)
+    current_lang = get_user_language(update.effective_user)
     
     language_text = get_text('language_menu', current_lang)
     await update.message.reply_text(
@@ -192,6 +207,20 @@ async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await update.message.reply_text(message)
 
+DAILY_SEARCHES = int(os.getenv('DAILY_SEARCHES', '30'))
+searches_today = Counter()  # (day, user id) -> address searches; starts from zero after a restart
+
+
+def allow_search(user_id):
+    today = datetime.now(timezone.utc).date()
+    for key in [k for k in searches_today if k[0] != today]:
+        del searches_today[key]
+    if searches_today[today, user_id] >= DAILY_SEARCHES:
+        return False
+    searches_today[today, user_id] += 1
+    return True
+
+
 def format_places(places, lang):
     """Text and buttons for one place or for several to choose from."""
     sure = all(place.sure for place in places)
@@ -202,8 +231,8 @@ def format_places(places, lang):
         text = "📍 " + "\n".join(title + [address])
         buttons = [[InlineKeyboardButton("Waze", url=waze_url(place)), InlineKeyboardButton("Google Maps", url=google_url(place))]]
     else:
-        text = "\n\n".join(f"{i}. " + "\n".join(filter(None, (p.name, p.address))) for i, p in enumerate(places, 1))
-        buttons = [[InlineKeyboardButton(f"{i}. {p.name or p.address}"[:60], url=waze_url(p))] for i, p in enumerate(places, 1)]
+        text = "\n\n".join(f"\u200e{i}. " + "\n".join(filter(None, (p.name, p.address))) for i, p in enumerate(places, 1))
+        buttons = [[InlineKeyboardButton(f"\u200e{i}. {p.name or p.address}"[:60], url=waze_url(p))] for i, p in enumerate(places, 1)]
         if sure:
             text = get_text('several_places', lang) + "\n\n" + text
     if not sure:
@@ -214,7 +243,7 @@ def format_places(places, lang):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Answer a link, coordinates, an address or a Telegram location with a Waze route."""
     message = update.message
-    lang = get_user_language(update.effective_user.id)
+    lang = reply_language(update.effective_user, message.text or message.caption)
 
     if message.venue:
         point = message.venue.location
@@ -227,7 +256,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:  # the hint is optional, the answer is not
             logger.warning("Typing indicator failed: %s", type(e).__name__)
         try:
-            places = await asyncio.to_thread(find_places, message.text or message.caption or "", lang)
+            places = await asyncio.to_thread(find_places, message.text or message.caption or "", lang,
+                                              lambda: allow_search(update.effective_user.id))
+        except LimitReached:
+            logger.info("Daily search limit reached")
+            await message.reply_text(get_text('error_limit', lang, limit=DAILY_SEARCHES))
+            return
         except NotOnlyAddress:
             await message.reply_text(get_text('error_not_only_address', lang))
             return
@@ -858,7 +892,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle button callbacks"""
     query = update.callback_query
     user_id = query.from_user.id
-    lang = get_user_language(user_id)
+    lang = get_user_language(query.from_user)
     
     # Create unique callback identifier to prevent duplicates
     callback_id = f"{user_id}_{query.id}_{query.data}"
@@ -897,7 +931,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Process the callback based on data
     try:
         if query.data == 'menu':
-            current_lang = get_user_language(user_id)
+            current_lang = get_user_language(query.from_user)
             menu_text = get_text('menu', current_lang)
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
@@ -907,7 +941,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"✅ Menu sent for user {user_id}")
         
         elif query.data == 'help':
-            current_lang = get_user_language(user_id)
+            current_lang = get_user_language(query.from_user)
             help_text = get_text('help', current_lang)
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
@@ -917,7 +951,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"✅ Help sent for user {user_id}")
         
         elif query.data == 'language':
-            current_lang = get_user_language(user_id)
+            current_lang = get_user_language(query.from_user)
             language_text = get_text('language_menu', current_lang)
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
@@ -956,13 +990,11 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     
     # Handle different types of updates
     if update and hasattr(update, 'message') and update.message:
-        user_id = update.message.from_user.id
-        lang = get_user_language(user_id)
+        lang = reply_language(update.message.from_user, update.message.text or update.message.caption)
         error_message = get_text('error_processing', lang)
         await update.message.reply_text(error_message)
     elif update and hasattr(update, 'callback_query') and update.callback_query:
-        user_id = update.callback_query.from_user.id
-        lang = get_user_language(user_id)
+        lang = get_user_language(update.callback_query.from_user)
         error_message = get_text('error_processing', lang)
         try:
             await update.callback_query.message.reply_text(error_message)
