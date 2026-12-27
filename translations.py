@@ -29,6 +29,7 @@ TRANSLATIONS = {
         ),
         'language_changed': "✅ Язык изменен на: {language}",
         'error_general': "❌ Не нашёл такое место.\n\nДобавьте город или пришлите ссылку Google Maps.",
+        'not_sure': "⚠️ Не уверен, что это то место. Проверьте город и дом:",
         'several_places': "Нашёл несколько мест. Выберите нужное:",
         'error_not_only_address': "Здесь не только адрес, могу ошибиться. Пришлите только адрес, например: Дизенгоф 50 Тель-Авив",
         'error_processing': (
@@ -61,6 +62,7 @@ TRANSLATIONS = {
         ),
         'language_changed': "✅ Language changed to: {language}",
         'error_general': "❌ I could not find this place.\n\nAdd the city or send a Google Maps link.",
+        'not_sure': "⚠️ I am not sure this is the right place. Check the city and the house number:",
         'several_places': "I found several places. Choose one:",
         'error_not_only_address': "There is more than an address here, so I could get it wrong. Send only the address, for example: Dizengoff 50 Tel Aviv",
         'error_processing': (
@@ -93,6 +95,7 @@ TRANSLATIONS = {
         ),
         'language_changed': "✅ Мову змінено на: {language}",
         'error_general': "❌ Не знайшов такого місця.\n\nДодайте місто або надішліть посилання Google Maps.",
+        'not_sure': "⚠️ Не впевнений, що це те місце. Перевірте місто й будинок:",
         'several_places': "Знайшов кілька місць. Виберіть потрібне:",
         'error_not_only_address': "Тут не лише адреса, можу помилитися. Надішліть лише адресу, наприклад: Дізенгоф 50 Тель-Авів",
         'error_processing': (
@@ -125,6 +128,7 @@ TRANSLATIONS = {
         ),
         'language_changed': "✅ השפה שונתה ל: {language}",
         'error_general': "❌ לא מצאתי את המקום.\n\nהוסיפו עיר או שלחו קישור של Google Maps.",
+        'not_sure': "⚠️ לא בטוח שזה המקום הנכון. בדקו את העיר ואת מספר הבית:",
         'several_places': "מצאתי כמה מקומות. בחרו אחד:",
         'error_not_only_address': "יש כאן יותר מכתובת ואני עלול לטעות. שלחו רק את הכתובת, למשל: דיזנגוף 50 תל אביב",
         'error_processing': (

@@ -62,3 +62,6 @@ secrets.json
 bot_analytics.json
 analytics_report.html
 anonymized_analytics.json
+
+# Telegram user IDs and languages
+user_preferences.json

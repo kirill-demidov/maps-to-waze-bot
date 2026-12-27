@@ -90,6 +90,9 @@ python main.py
 
 ### Manual Docker Deployment
 ```bash
+# The bot keeps chosen languages here; create it once
+mkdir -p data && [ -e data/user_preferences.json ] || echo '{}' > data/user_preferences.json
+
 # Build and run production container
 docker-compose up -d --build
 ```
@@ -151,7 +154,7 @@ maps-to-waze-bot/
 ├── env.example             # Environment template
 ├── env.local               # Local environment (gitignored)
 ├── env-cloud.yaml          # Cloud environment (gitignored)
-├── user_preferences.json   # User settings
+├── user_preferences.json   # User settings (created by the bot, gitignored)
 └── waze_bot_icon.png       # Bot icon
 ```
 

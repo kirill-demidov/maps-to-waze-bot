@@ -194,16 +194,20 @@ async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def format_places(places, lang):
     """Text and buttons for one place or for several to choose from."""
+    sure = all(place.sure for place in places)
     if len(places) == 1:
         place = places[0]
-        address = place.address if place.name not in place.address else place.address or place.name
+        address = place.address or f"{place.lat}, {place.lng}"
         title = [place.name] if place.name and place.name not in address else []
-        text = "📍 " + "\n".join(title + [address or f"{place.lat}, {place.lng}"])
+        text = "📍 " + "\n".join(title + [address])
         buttons = [[InlineKeyboardButton("Waze", url=waze_url(place)), InlineKeyboardButton("Google Maps", url=google_url(place))]]
     else:
-        lines = [f"{i}. {p.name}\n{p.address}" for i, p in enumerate(places, 1)]
-        text = get_text('several_places', lang) + "\n\n" + "\n\n".join(lines)
-        buttons = [[InlineKeyboardButton(f"{i}. {p.name}"[:60], url=waze_url(p))] for i, p in enumerate(places, 1)]
+        text = "\n\n".join(f"{i}. " + "\n".join(filter(None, (p.name, p.address))) for i, p in enumerate(places, 1))
+        buttons = [[InlineKeyboardButton(f"{i}. {p.name or p.address}"[:60], url=waze_url(p))] for i, p in enumerate(places, 1)]
+        if sure:
+            text = get_text('several_places', lang) + "\n\n" + text
+    if not sure:
+        text = get_text('not_sure', lang) + "\n\n" + text
     return text, InlineKeyboardMarkup(buttons)
 
 
