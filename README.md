@@ -119,7 +119,7 @@ DAILY_SEARCHES=30  # Optional, address searches per person per day
 - `/help` - Display help information
 - `/menu` - Show main menu
 - `/language` - Change bot language
-- `/admin` - Admin panel (admin users only)
+- `/admin` - Usage statistics in the chat, `/admin <user ID>` for one user (admin users only, private chat)
 - `/myid` - Get your user ID
 
 ## Interactive Features
@@ -127,7 +127,7 @@ DAILY_SEARCHES=30  # Optional, address searches per person per day
 - **Language Selection**: Choose between English, Russian, Ukrainian and Hebrew
 - **Menu Navigation**: Interactive buttons for easy navigation
 - **User Preferences**: Bot remembers your language choice
-- **Admin Panel**: Analytics and management tools
+- **Usage Statistics**: `/admin` counts requests in SQLite (`data/stats.db`); message texts are not stored
 
 ## Architecture
 

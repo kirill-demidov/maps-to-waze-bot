@@ -19,15 +19,7 @@ from places import LimitReached, NotOnlyAddress, Place, find_places, google_url,
 # Import translations
 from translations import get_text, get_button_text, get_language_name, is_valid_language, LANGUAGES
 
-# Import analytics
-try:
-    from analytics import analytics
-    ANALYTICS_AVAILABLE = True
-except ImportError:
-    ANALYTICS_AVAILABLE = False
-    analytics = None
-
-
+import stats
 
 # Admin panel settings
 ADMIN_USER_IDS = os.getenv('ADMIN_USER_IDS', '').split(',')  # Comma-separated list of admin Telegram user IDs
@@ -166,30 +158,20 @@ async def language_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin panel command"""
-    user_id = update.effective_user.id
-    
-    if not is_admin_user(user_id):
-        await update.message.reply_text("❌ Access denied. You are not an admin.")
+    """Usage statistics, for admins and only in a private chat"""
+    message = update.effective_message
+    if not is_admin_user(update.effective_user.id):
+        await message.reply_text("❌ Access denied. You are not an admin.")
         return
-    
-    # Get the bot's URL from environment or construct it
-    bot_url = os.getenv('BOT_URL', 'http://159.223.0.234:8080')
-    admin_url = f"{bot_url}/admin?user_id={user_id}"
-    
-    admin_message = (
-        f"🔐 Admin Panel\n\n"
-        f"🌐 Analytics Dashboard: {admin_url}\n\n"
-        f"📊 Available features:\n"
-        f"• Real-time bot statistics\n"
-        f"• User activity tracking\n"
-        f"• Link processing analytics\n"
-        f"• Language usage statistics\n"
-        f"• User search by ID\n\n"
-        f"⚠️ Security: Only you can access this panel"
-    )
-    
-    await update.message.reply_text(admin_message)
+    if update.effective_chat.type != 'private':
+        await message.reply_text("Статистика доступна только в личном чате с ботом.")
+        return
+    if not context.args:
+        await message.reply_text(stats.report())
+    elif re.fullmatch(r'[0-9]{1,18}', context.args[0]):
+        await message.reply_text(stats.report(int(context.args[0])))
+    else:
+        await message.reply_text("Формат: /admin или /admin <ID пользователя>")
 
 async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show user's Telegram ID"""
@@ -241,9 +223,18 @@ def format_places(places, lang):
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Answer a link, coordinates, an address or a Telegram location with a Waze route."""
+    """Answer the message and count the request."""
+    lang = reply_language(update.effective_user, update.message.text or update.message.caption)
+    outcome = 'error'
+    try:
+        outcome = await answer_message(update, lang)
+    finally:
+        stats.record(update.effective_user.id, lang, outcome)
+
+
+async def answer_message(update: Update, lang):
+    """Answer a link, coordinates, an address or a Telegram location with a Waze route. Returns the outcome."""
     message = update.message
-    lang = reply_language(update.effective_user, message.text or message.caption)
 
     if message.venue:
         point = message.venue.location
@@ -261,21 +252,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except LimitReached:
             logger.info("Daily search limit reached")
             await message.reply_text(get_text('error_limit', lang, limit=DAILY_SEARCHES))
-            return
+            return 'limit'
         except NotOnlyAddress:
             await message.reply_text(get_text('error_not_only_address', lang))
-            return
+            return 'not_address'
 
     logger.info("Request answered, places found: %d", len(places))
     if not places:
         await message.reply_text(get_text('error_general', lang))
-        return
+        return 'not_found'
     text, buttons = format_places(places, lang)
     await message.reply_text(text, reply_markup=buttons, disable_web_page_preview=True)
+    return 'found'
+
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        """Handle health check requests and analytics"""
+        """Handle health check requests"""
         try:
             parsed_path = urllib.parse.urlparse(self.path)
             path = parsed_path.path
@@ -286,15 +279,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 self.send_header('Content-type', 'text/plain')
                 self.end_headers()
                 self.wfile.write(b'OK')
-            elif path == "/admin":
-                # Admin panel - check user ID from query parameter
-                self.handle_admin_access(parsed_path.query)
-            elif path == "/admin/api/stats":
-                # Admin API - check user ID from query parameter
-                self.handle_admin_api_access(parsed_path.query, "stats")
-            elif path == "/admin/api/user":
-                # Admin API - check user ID from query parameter
-                self.handle_admin_api_access(parsed_path.query, "user")
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -339,432 +323,12 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     
 
     
-    def handle_admin_access(self, query):
-        """Handle admin panel access with user ID verification"""
-        try:
-            params = urllib.parse.parse_qs(query)
-            user_id = params.get('user_id', [None])[0]
-            
-            if not user_id or not is_admin_user(int(user_id)):
-                self.send_error(403, "Access denied. Admin privileges required.")
-                return
-            
-            self.send_analytics_page()
-            
-        except Exception as e:
-            self.send_error(500, f"Error accessing admin panel: {str(e)}")
-    
-    def handle_admin_api_access(self, query, api_type):
-        """Handle admin API access with user ID verification"""
-        try:
-            params = urllib.parse.parse_qs(query)
-            user_id = params.get('user_id', [None])[0]
-            
-            if not user_id or not is_admin_user(int(user_id)):
-                self.send_error(403, "Access denied. Admin privileges required.")
-                return
-            
-            if api_type == "stats":
-                self.send_json_stats()
-            elif api_type == "user":
-                self.send_user_stats(query)
-            else:
-                self.send_error(404, "API endpoint not found")
-                
-        except Exception as e:
-            self.send_error(500, f"Error accessing admin API: {str(e)}")
-    
-    def send_analytics_page(self):
-        """Send the analytics HTML page"""
-        try:
-            # Import the HTML content directly
-            html = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Bot Analytics Dashboard</title>
-    <style>
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            margin: 0;
-            padding: 20px;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            min-height: 100vh;
-            color: #333;
-        }
-        .container {
-            max-width: 1200px;
-            margin: 0 auto;
-            background: white;
-            border-radius: 10px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
-            overflow: hidden;
-        }
-        .header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 30px;
-            text-align: center;
-        }
-        .header h1 {
-            margin: 0;
-            font-size: 2.5em;
-            font-weight: 300;
-        }
-        .content {
-            padding: 30px;
-        }
-        .stats-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 20px;
-            margin-bottom: 30px;
-        }
-        .stat-card {
-            background: #f8f9fa;
-            border-radius: 10px;
-            padding: 20px;
-            border-left: 4px solid #667eea;
-            transition: transform 0.2s;
-        }
-        .stat-card:hover {
-            transform: translateY(-2px);
-        }
-        .stat-number {
-            font-size: 2em;
-            font-weight: bold;
-            color: #667eea;
-            margin-bottom: 10px;
-        }
-        .stat-label {
-            color: #666;
-            font-size: 0.9em;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-        }
-        .chart-container {
-            background: white;
-            border-radius: 10px;
-            padding: 20px;
-            margin-bottom: 20px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-        }
-        .chart-title {
-            font-size: 1.2em;
-            font-weight: bold;
-            margin-bottom: 15px;
-            color: #333;
-        }
-        .refresh-btn {
-            background: #667eea;
-            color: white;
-            border: none;
-            padding: 10px 20px;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 1em;
-            margin-bottom: 20px;
-        }
-        .refresh-btn:hover {
-            background: #5a6fd8;
-        }
-        .loading {
-            text-align: center;
-            padding: 20px;
-            color: #666;
-        }
-        .error {
-            background: #ffebee;
-            color: #c62828;
-            padding: 15px;
-            border-radius: 5px;
-            margin: 10px 0;
-        }
-        .user-search {
-            margin-bottom: 20px;
-        }
-        .user-search input {
-            padding: 10px;
-            border: 1px solid #ddd;
-            border-radius: 5px;
-            width: 200px;
-            margin-right: 10px;
-        }
-        .user-search button {
-            background: #667eea;
-            color: white;
-            border: none;
-            padding: 10px 15px;
-            border-radius: 5px;
-            cursor: pointer;
-        }
-        .back-btn {
-            background: #6c757d;
-            color: white;
-            border: none;
-            padding: 10px 20px;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 1em;
-            margin-bottom: 20px;
-        }
-        .back-btn:hover {
-            background: #5a6268;
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <h1>🔐 Admin Analytics Dashboard</h1>
-            <p>Secure admin panel - Real-time statistics and insights</p>
-        </div>
-        
-        <div class="content">
-            <button class="back-btn" onclick="window.close()">🔙 Close</button>
-            <button class="refresh-btn" onclick="loadStats()">🔄 Refresh Data</button>
-            
-            <div class="user-search">
-                <input type="number" id="userSearch" placeholder="Enter User ID">
-                <button onclick="loadUserStats()">Search User</button>
-            </div>
-            
-            <div id="statsContainer">
-                <div class="loading">Loading statistics...</div>
-            </div>
-        </div>
-    </div>
-
-    <script>
-        function loadStats() {
-            document.getElementById('statsContainer').innerHTML = '<div class="loading">Loading statistics...</div>';
-            
-            // Get user_id from URL parameters
-            const urlParams = new URLSearchParams(window.location.search);
-            const userId = urlParams.get('user_id');
-            
-            fetch('/admin/api/stats?user_id=' + userId)
-                .then(response => response.json())
-                .then(data => {
-                    displayStats(data);
-                })
-                .catch(error => {
-                    document.getElementById('statsContainer').innerHTML = 
-                        '<div class="error">Error loading statistics: ' + error.message + '</div>';
-                });
-        }
-        
-        function loadUserStats() {
-            const searchUserId = document.getElementById('userSearch').value;
-            if (!searchUserId) {
-                alert('Please enter a User ID');
-                return;
-            }
-            
-            // Get admin user_id from URL parameters
-            const urlParams = new URLSearchParams(window.location.search);
-            const adminUserId = urlParams.get('user_id');
-            
-            fetch('/admin/api/user?user_id=' + adminUserId + '&search_user_id=' + searchUserId)
-                .then(response => response.json())
-                .then(data => {
-                    displayUserStats(data);
-                })
-                .catch(error => {
-                    alert('Error loading user statistics: ' + error.message);
-                });
-        }
-        
-        function displayStats(data) {
-            const container = document.getElementById('statsContainer');
-            
-            let html = `
-                <div class="stats-grid">
-                    <div class="stat-card">
-                        <div class="stat-number">${data.total_users || 0}</div>
-                        <div class="stat-label">Total Users</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-number">${data.total_interactions || 0}</div>
-                        <div class="stat-label">Total Interactions</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-number">${data.request_stats?.total_requests || 0}</div>
-                        <div class="stat-label">Total Requests</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-number">${data.success_rate || 0}%</div>
-                        <div class="stat-label">Success Rate</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-number">${data.request_stats?.avg_response_time || 0}s</div>
-                        <div class="stat-label">Avg Response Time</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-number">${data.uptime || 'Unknown'}</div>
-                        <div class="stat-label">Uptime</div>
-                    </div>
-                </div>
-                
-                <div class="chart-container">
-                    <div class="chart-title">Link Processing Statistics</div>
-                    <p><strong>Total:</strong> ${data.link_processing?.total || 0}</p>
-                    <p><strong>Successful:</strong> ${data.link_processing?.successful || 0}</p>
-                    <p><strong>Failed:</strong> ${data.link_processing?.failed || 0}</p>
-                </div>
-                
-                <div class="chart-container">
-                    <div class="chart-title">Request Statistics</div>
-                    <p><strong>Total Requests:</strong> ${data.request_stats?.total_requests || 0}</p>
-                    <p><strong>Average Response Time:</strong> ${data.request_stats?.avg_response_time || 0}s</p>
-                    <h4>Requests by Type:</h4>
-                    <ul>
-                        ${Object.entries(data.request_stats?.by_type || {}).map(([type, stats]) => 
-                            `<li><strong>${type}:</strong> ${stats.count} (${stats.successful} successful, ${stats.failed} failed, avg: ${stats.avg_response_time}s)</li>`
-                        ).join('')}
-                    </ul>
-                </div>
-                
-                <div class="chart-container">
-                    <div class="chart-title">Top Commands</div>
-                    <ul>
-            `;
-            
-            if (data.top_commands) {
-                for (const [command, count] of Object.entries(data.top_commands)) {
-                    html += `<li><strong>${command}:</strong> ${count}</li>`;
-                }
-            }
-            
-            html += `
-                    </ul>
-                </div>
-                
-                <div class="chart-container">
-                    <div class="chart-title">Language Distribution</div>
-                    <ul>
-            `;
-            
-            if (data.language_distribution) {
-                for (const [lang, count] of Object.entries(data.language_distribution)) {
-                    html += `<li><strong>${lang}:</strong> ${count}</li>`;
-                }
-            }
-            
-            html += `
-                    </ul>
-                </div>
-                
-                <div class="chart-container">
-                    <div class="chart-title">Recent Activity (Last 7 Days)</div>
-            `;
-            
-            if (data.recent_activity) {
-                for (const day of data.recent_activity) {
-                    html += `
-                        <p><strong>${day.date}:</strong> ${day.stats.total_interactions} interactions, 
-                        ${day.stats.unique_users.length} unique users</p>
-                    `;
-                }
-            }
-            
-            html += '</div>';
-            
-            container.innerHTML = html;
-        }
-        
-        function displayUserStats(userData) {
-            if (!userData) {
-                alert('User not found');
-                return;
-            }
-            
-            const container = document.getElementById('statsContainer');
-            container.innerHTML = `
-                <div class="chart-container">
-                    <div class="chart-title">User Statistics</div>
-                    <p><strong>User ID:</strong> ${searchUserId}</p>
-                    <p><strong>Username:</strong> ${userData.user_info?.username || 'N/A'}</p>
-                    <p><strong>Name:</strong> ${userData.user_info?.first_name || ''} ${userData.user_info?.last_name || ''}</p>
-                    <p><strong>First Seen:</strong> ${userData.first_seen}</p>
-                    <p><strong>Last Seen:</strong> ${userData.last_seen}</p>
-                    <p><strong>Total Interactions:</strong> ${userData.total_interactions}</p>
-                    <p><strong>Successful Interactions:</strong> ${userData.successful_interactions}</p>
-                    <p><strong>Failed Interactions:</strong> ${userData.failed_interactions}</p>
-                    <p><strong>Language:</strong> ${userData.language}</p>
-                    
-                    <h3>Actions:</h3>
-                    <ul>
-                        ${Object.entries(userData.actions || {}).map(([action, count]) => 
-                            `<li><strong>${action}:</strong> ${count}</li>`
-                        ).join('')}
-                    </ul>
-                </div>
-            `;
-        }
-        
-        // Load stats on page load
-        window.onload = loadStats;
-    </script>
-</body>
-</html>
-            """
-            
-            self.send_response(200)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-            self.wfile.write(html.encode('utf-8'))
-            
-        except Exception as e:
-            self.send_error(500, f"Error loading analytics: {str(e)}")
-    
-    def send_json_stats(self):
-        """Send JSON statistics"""
-        try:
-            from analytics import BotAnalytics
-            analytics = BotAnalytics()
-            stats = analytics.get_global_stats()
-            
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(stats, indent=2).encode('utf-8'))
-            
-        except Exception as e:
-            self.send_error(500, f"Error getting stats: {str(e)}")
-    
-    def send_user_stats(self, query):
-        """Send user-specific statistics"""
-        try:
-            from analytics import BotAnalytics
-            params = urllib.parse.parse_qs(query)
-            search_user_id = params.get('search_user_id', [None])[0]
-            
-            if not search_user_id:
-                self.send_error(400, "Search User ID required")
-                return
-            
-            analytics = BotAnalytics()
-            user_stats = analytics.get_user_stats(int(search_user_id))
-            
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(user_stats, indent=2).encode('utf-8'))
-            
-        except Exception as e:
-            self.send_error(500, f"Error getting user stats: {str(e)}")
-    
-
-    
     def log_message(self, format, *args):
         # Suppress HTTP server logs
         pass
 
 def run_http_server():
-    """Run HTTP server for health checks and analytics"""
+    """Run HTTP server for health checks"""
     port = int(os.getenv('PORT', 8081))
     server = HTTPServer(('', port), HealthCheckHandler)
     print(f"🌐 HTTP server started on port {port}")
@@ -924,10 +488,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"⚠️ Ignoring old/invalid callback: {callback_id}")
             return
     
-    # Track analytics
-    if ANALYTICS_AVAILABLE and analytics:
-        analytics.track_user_interaction(user_id, f"button_{query.data}", True)
-    
     # Process the callback based on data
     try:
         if query.data == 'menu':
@@ -964,10 +524,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             selected_lang = query.data.replace('lang_', '')
             if is_valid_language(selected_lang):
                 save_user_language(user_id, selected_lang)
-                
-                # Track language change
-                if ANALYTICS_AVAILABLE and analytics:
-                    analytics.track_language_change(user_id, selected_lang)
                 
                 language_name = get_language_name(selected_lang)
                 success_message = get_text('language_changed', selected_lang, language=language_name)

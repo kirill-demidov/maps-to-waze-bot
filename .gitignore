@@ -65,3 +65,6 @@ anonymized_analytics.json
 
 # Telegram user IDs and languages
 user_preferences.json
+
+# Runtime data: preferences and usage statistics
+data/
